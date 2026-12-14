@@ -7,7 +7,8 @@ It supports standard Go struct tags (`json` by default), custom delimiters, cust
 ## Features
 
 - **Struct support (`Expand`)**: Resolves placeholders using struct field tags (`json` by default).
-- **Map support (`ExpandString`)**: Resolves placeholders using a `map[string]any`. Unmatched placeholders are left untouched.
+- **Map support (`ExpandString`)**: Resolves placeholders using a `map[string]any`.
+- **Strict by default**: Both functions fail on a missing placeholder, unless it is listed in `WithIgnore`.
 - **Embedded structs**: Automatically flattens anonymous/embedded struct fields.
 - **Custom delimiters**: Supports custom start/end markers like `<%` and `%>` instead of `{` and `}`.
 - **Custom type formatters**: Intercept specific data types before fallback formatting applies.
@@ -64,7 +65,7 @@ If the template contains unmapped placeholders after evaluation, `Expand` return
 
 ### 2. Expand using a Map
 
-Use `ExpandString` when working with dynamic maps. Unlike `Expand`, `ExpandString` does not fail if placeholders are missing from the map—it leaves unmapped tokens intact.
+Use `ExpandString` when working with dynamic maps. Like `Expand`, it returns an error if a placeholder is missing from the map. Use `WithIgnore` to leave selected placeholders intact.
 
 ```go
 data := map[string]any{
@@ -74,7 +75,7 @@ data := map[string]any{
 
 tpl := "Connecting to {host}:{port} (timeout: {timeout}s)..."
 
-result, err := tokfmt.ExpandString(tpl, data)
+result, err := tokfmt.ExpandString(tpl, data, tokfmt.WithIgnore("timeout"))
 if err != nil {
 	log.Fatal(err)
 }
@@ -88,6 +89,34 @@ fmt.Println(result)
 ## Configuration Options
 
 Both `Expand` and `ExpandString` accept functional options to customize parsing behavior.
+
+### Allow Missing Placeholders (`WithIgnore`)
+
+List the names, without delimiters, that may have no value:
+
+```go
+result, _ := tokfmt.ExpandString("{host} {timeout}", map[string]any{"host": "localhost"},
+	tokfmt.WithIgnore("timeout"))
+// Output: localhost {timeout}
+```
+
+An ignored placeholder that does have a value is replaced as usual. Inserted values are never expanded again.
+
+### Extra Values from a Map (`WithMap`)
+
+Fill placeholders that the struct does not define:
+
+```go
+user := User{Name: "Alice", Role: "Admin"}
+extra := map[string]any{"env": "prod", "name": "ignored"}
+
+result, _ := tokfmt.Expand("{name} ({role}) on {env}", user, tokfmt.WithMap(extra))
+// Output: Alice (Admin) on prod
+```
+
+The struct takes priority: a tagged field wins over a map key of the same name, even if the field is empty. `Expand` still returns an error if a placeholder is found in neither source. With `ExpandString`, the `data` argument takes priority and `WithMap` supplies defaults, so one option can be shared across many calls.
+
+---
 
 ### Custom Delimiters (`WithDelimiters`)
 
@@ -187,11 +216,11 @@ result, _ := tokfmt.Expand("Order {order_id} created by {created_by}", order)
 
 ## Error Handling
 
-`Expand` can return the following errors:
+`Expand` can return the following errors (`ExpandString` returns only the last one):
 
 - `tokfmt.ErrNilObject`: Triggered when `obj` is `nil`.
 - `tokfmt.ErrInvalidType`: Triggered when `obj` is not a struct or a non-nil pointer resolving to a struct.
-- Standard `fmt.Errorf`: Returned if unmapped `{placeholders}` remain in the template after expansion.
+- Standard `fmt.Errorf`: Returned if the template has `{placeholders}` with no value that are not listed in `WithIgnore`. The message lists them.
 
 ---
 

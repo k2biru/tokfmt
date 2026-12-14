@@ -20,6 +20,8 @@ type Formatter func(any) (string, bool)
 
 type config struct {
 	formatters []Formatter
+	data       map[string]any
+	ignored    map[string]bool
 	tagName    string
 	startDelim string
 	endDelim   string
@@ -56,8 +58,39 @@ func WithDelimiters(start, end string) Option {
 	}
 }
 
+// WithMap supplies extra token values from a map. The primary source (the struct
+// in Expand, or the data argument in ExpandString) takes priority; the map is only
+// consulted for keys the primary source does not define.
+// When used more than once, later maps override earlier ones for the same key.
+func WithMap(data map[string]any) Option {
+	return func(c *config) {
+		if c.data == nil {
+			c.data = make(map[string]any, len(data))
+		}
+		for key, val := range data {
+			c.data[key] = val
+		}
+	}
+}
+
+// WithIgnore names placeholders that are allowed to have no value. Pass the names
+// without delimiters. An ignored placeholder with no value is left in the output
+// as is; one that has a value is replaced as usual.
+func WithIgnore(names ...string) Option {
+	return func(c *config) {
+		if c.ignored == nil {
+			c.ignored = make(map[string]bool, len(names))
+		}
+		for _, name := range names {
+			c.ignored[name] = true
+		}
+	}
+}
+
 // Expand substitutes bracketed placeholders within a template string using
-// field values gathered from a provided struct object.
+// field values gathered from a provided struct object. Placeholders with no matching
+// struct field are resolved from the map given by WithMap, if any. It returns an
+// error if a placeholder has no value and is not listed in WithIgnore.
 func Expand(template string, obj any, opts ...Option) (string, error) {
 	if obj == nil {
 		return "", ErrNilObject
@@ -86,12 +119,13 @@ func Expand(template string, obj any, opts ...Option) (string, error) {
 
 	tags := make(map[string]string)
 	flattenStruct(val, tags, cfg)
+	addFallback(tags, cfg)
 
-	return renderTemplate(template, tags, cfg, true)
+	return renderTemplate(template, tags, cfg)
 }
 
 // ExpandString replaces placeholders using a manual map of token keys to values.
-// It only replaces placeholders where a matching key is found in the map, leaving others intact.
+// Like Expand, it returns an error if a placeholder has no value and is not listed in WithIgnore.
 func ExpandString(template string, data map[string]any, opts ...Option) (string, error) {
 	cfg := &config{
 		startDelim: "{",
@@ -105,12 +139,23 @@ func ExpandString(template string, data map[string]any, opts ...Option) (string,
 	for key, val := range data {
 		tags[key] = formatValue(reflect.ValueOf(val), cfg)
 	}
+	addFallback(tags, cfg)
 
-	return renderTemplate(template, tags, cfg, false)
+	return renderTemplate(template, tags, cfg)
+}
+
+// addFallback fills in the WithMap values for keys that are not already defined.
+func addFallback(tags map[string]string, cfg *config) {
+	for key, val := range cfg.data {
+		if _, ok := tags[key]; !ok {
+			tags[key] = formatValue(reflect.ValueOf(val), cfg)
+		}
+	}
 }
 
 // renderTemplate coordinates the token identification, escaping logic, and value substitution.
-func renderTemplate(template string, tags map[string]string, cfg *config, validate bool) (string, error) {
+// The template is read once, so inserted values are never expanded again.
+func renderTemplate(template string, tags map[string]string, cfg *config) (string, error) {
 	if cfg.startDelim == "" || cfg.endDelim == "" {
 		return template, nil
 	}
@@ -123,30 +168,55 @@ func renderTemplate(template string, tags map[string]string, cfg *config, valida
 	markerStart := "\x00TOKSTART\x00"
 	markerEnd := "\x00TOKEND\x00"
 
-	result := template
+	// Temporarily mask out authentic escaped sequences
+	rest := strings.ReplaceAll(template, startEsc, markerStart)
+	rest = strings.ReplaceAll(rest, endEsc, markerEnd)
 
-	// Step 1: Temporarily mask out authentic escaped sequences
-	result = strings.ReplaceAll(result, startEsc, markerStart)
-	result = strings.ReplaceAll(result, endEsc, markerEnd)
+	unmask := strings.NewReplacer(markerStart, cfg.startDelim, markerEnd, cfg.endDelim)
 
-	// Step 2: Swap layout identifiers with gathered data strings
-	for tag, value := range tags {
-		placeholder := cfg.startDelim + tag + cfg.endDelim
-		result = strings.ReplaceAll(result, placeholder, value)
-	}
+	var out strings.Builder
+	var missing []string
 
-	// Step 3: Perform strict structural validation check if requested
-	if validate {
-		if strings.Contains(result, cfg.startDelim) && strings.Contains(result, cfg.endDelim) {
-			return "", fmt.Errorf("template contains unmapped placeholders: %s", result)
+	for {
+		start := strings.Index(rest, cfg.startDelim)
+		if start < 0 {
+			break
 		}
+		nameStart := start + len(cfg.startDelim)
+		length := strings.Index(rest[nameStart:], cfg.endDelim)
+		if length < 0 {
+			break
+		}
+		nameEnd := nameStart + length
+
+		// Use the innermost opening delimiter; earlier ones are literal text.
+		if inner := strings.LastIndex(rest[nameStart:nameEnd], cfg.startDelim); inner >= 0 {
+			start = nameStart + inner
+			nameStart = start + len(cfg.startDelim)
+		}
+
+		name := rest[nameStart:nameEnd]
+		end := nameEnd + len(cfg.endDelim)
+
+		out.WriteString(unmask.Replace(rest[:start]))
+		if value, ok := tags[name]; ok {
+			out.WriteString(value)
+		} else {
+			placeholder := rest[start:end]
+			out.WriteString(placeholder)
+			if !cfg.ignored[name] {
+				missing = append(missing, placeholder)
+			}
+		}
+		rest = rest[end:]
 	}
 
-	// Step 4: Downgrade masked layout entities back to pure literal string markers
-	result = strings.ReplaceAll(result, markerStart, cfg.startDelim)
-	result = strings.ReplaceAll(result, markerEnd, cfg.endDelim)
+	if len(missing) > 0 {
+		return "", fmt.Errorf("template contains unmapped placeholders: %s", strings.Join(missing, ", "))
+	}
 
-	return result, nil
+	out.WriteString(unmask.Replace(rest))
+	return out.String(), nil
 }
 
 func formatValue(fieldVal reflect.Value, cfg *config) string {

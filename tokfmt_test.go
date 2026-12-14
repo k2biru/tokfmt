@@ -198,6 +198,144 @@ func TestExpand(t *testing.T) {
 	}
 }
 
+func TestWithMap(t *testing.T) {
+	data := &Payload{Metadata: Metadata{ID: "42"}, Level: 1}
+	upper := tokfmt.WithFormatter(func(v any) (string, bool) {
+		if s, ok := v.(CustomType); ok {
+			return "formatted-" + s.String(), true
+		}
+		return "", false
+	})
+
+	tests := []struct {
+		name     string
+		template string
+		opts     []tokfmt.Option
+		want     string
+		wantErr  bool
+	}{
+		{
+			name:     "map fills tokens missing from struct",
+			template: "/{id}/{level}/{env}",
+			opts:     []tokfmt.Option{tokfmt.WithMap(map[string]any{"env": "prod"})},
+			want:     "/42/high/prod",
+		},
+		{
+			name:     "struct wins over map, even when its value is empty",
+			template: "{id}[{value}]",
+			opts:     []tokfmt.Option{tokfmt.WithMap(map[string]any{"id": "map", "value": "map"})},
+			want:     "42[]",
+		},
+		{
+			name:     "formatter applies to map values regardless of option order",
+			template: "{kind}",
+			opts:     []tokfmt.Option{tokfmt.WithMap(map[string]any{"kind": CustomType(1)}), upper},
+			want:     "formatted-alpha",
+		},
+		{
+			name:     "later map overrides earlier map",
+			template: "{a}-{b}",
+			opts: []tokfmt.Option{
+				tokfmt.WithMap(map[string]any{"a": 1, "b": 2}),
+				tokfmt.WithMap(map[string]any{"b": 3}),
+			},
+			want: "1-3",
+		},
+		{
+			name:     "escaped token is not filled from map",
+			template: "{{env}} {env}",
+			opts:     []tokfmt.Option{tokfmt.WithMap(map[string]any{"env": "prod"})},
+			want:     "{env} prod",
+		},
+		{
+			name:     "error when token is in neither source",
+			template: "{id}/{nope}",
+			opts:     []tokfmt.Option{tokfmt.WithMap(map[string]any{"env": "prod"})},
+			wantErr:  true,
+		},
+		{
+			name:     "nil map is a no-op",
+			template: "{id}",
+			opts:     []tokfmt.Option{tokfmt.WithMap(nil)},
+			want:     "42",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tokfmt.Expand(tt.template, data, tt.opts...)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Expand() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("Expand() got = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Shared options can be reused across calls: data wins, WithMap supplies defaults.
+func TestExpandStringWithMap(t *testing.T) {
+	defaults := map[string]any{"env": "prod", "region": "id"}
+	shared := tokfmt.WithMap(defaults)
+
+	tests := []struct {
+		name string
+		data map[string]any
+		want string
+	}{
+		{"defaults fill missing keys", map[string]any{"name": "a"}, "a prod id {x}"},
+		{"data overrides defaults", map[string]any{"name": "b", "env": "dev"}, "b dev id {x}"},
+		{"nil data uses defaults only", nil, "{name} prod id {x}"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tokfmt.ExpandString("{name} {env} {region} {x}", tt.data, shared, tokfmt.WithIgnore("name", "x"))
+			if err != nil {
+				t.Fatalf("ExpandString() error = %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("ExpandString() got = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	if len(defaults) != 2 {
+		t.Errorf("defaults map was modified: %v", defaults)
+	}
+}
+
+func TestWithIgnore(t *testing.T) {
+	data := map[string]any{"a": "1", "injected": "{secret}", "secret": "s"}
+
+	tests := []struct {
+		name     string
+		template string
+		ignore   []string
+		want     string
+		wantErr  bool
+	}{
+		{"missing and ignored stays", "{a} {b}", []string{"b"}, "1 {b}", false},
+		{"ignored with a value is replaced", "{a}", []string{"a"}, "1", false},
+		{"other missing names still fail", "{b} {c}", []string{"b"}, "", true},
+		{"values are not expanded again", "{injected}", nil, "{secret}", false},
+		{"literal brace before a placeholder", `{"k":"{a}"}`, nil, `{"k":"1"}`, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tokfmt.ExpandString(tt.template, data, tokfmt.WithIgnore(tt.ignore...))
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ExpandString() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("ExpandString() got = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // BenchmarkExpandStandard evaluates performance processing a flat embedded struct with native types
 func BenchmarkExpandStandard(b *testing.B) {
 	val := 123.45
@@ -278,17 +416,26 @@ func TestExpandString(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "Partial substitution leaving unmapped tokens untouched",
+			name: "Ignored placeholder is left untouched",
 			args: args{
 				template: "template_{token_a}_isolated_{token_b}",
 				data: map[string]any{
 					"token_a": "resolved_value",
 					// token_b is omitted intentionally to confirm it stays as literal '{token_b}'
 				},
-				opts: nil,
+				opts: []tokfmt.Option{tokfmt.WithIgnore("token_b")},
 			},
 			want:    "template_resolved_value_isolated_{token_b}",
 			wantErr: false,
+		},
+		{
+			name: "Failure case due to missing map key",
+			args: args{
+				template: "template_{token_a}_{token_b}",
+				data:     map[string]any{"token_a": "resolved_value"},
+			},
+			want:    "",
+			wantErr: true,
 		},
 		{
 			name: "Verify map escaping bypass rule preserves syntax blocks",
